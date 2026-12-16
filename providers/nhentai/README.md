@@ -38,6 +38,7 @@ has the steps. To build it yourself: `docker build -t nhentai-provider .`, or wi
 | `GALLERY_PER_MINUTE` | `16` | Gallery reads in any minute |
 | `TAGS_PER_MINUTE` | `12` | Tag lookups in any minute |
 | `MIN_INTERVAL_MS` | `1000` | Gap between any two requests to nhentai |
+| `FLARESOLVERR_URL` | unset | A [FlareSolverr](https://github.com/FlareSolverr/FlareSolverr) instance, such as `http://flaresolverr:8191`. When set, a request Cloudflare challenges is retried once through it |
 
 The API needs no key. Without one, nhentai allows 10 searches, 20 gallery reads and 15 tag lookups
 a minute per IP address (its `429` answers carry the limit); the defaults stay below that and leave
@@ -47,10 +48,27 @@ itself answers `429`, the provider sends nothing more to that endpoint until nhe
 `Retry-After` has passed. With an API key, raise the per-minute values to what nhentai gives your
 key.
 
-nhentai sits behind Cloudflare. The provider makes plain requests with its own User-Agent and does
-not try to get past a bot check: if Cloudflare challenges a request, the provider answers `502`,
-never an empty list. The `/api/v2` endpoints answer such requests today; nhentai's older `/api`
-endpoints do not, so the provider does not use them.
+nhentai sits behind Cloudflare. The provider makes plain requests with its own User-Agent. The
+`/api/v2` endpoints answer such requests today; nhentai's older `/api` endpoints do not, so the
+provider does not use them. Without `FLARESOLVERR_URL`, a request Cloudflare challenges (`403`, or
+`cf-mitigated: challenge`) is answered `502`, never an empty list.
+
+With `FLARESOLVERR_URL` set, that request is sent once more through FlareSolverr's `request.get`,
+which loads it in a real browser; the JSON is read back out of the browser's page. It still counts
+against the provider's own limits, is not retried again, and goes without `NHENTAI_API_KEY`, since
+FlareSolverr cannot send headers. If FlareSolverr fails or the browser is challenged too, the
+answer is `502`. Requests that are not challenged never go through FlareSolverr.
+
+```yaml
+services:
+  nhentai:
+    image: nhentai-provider
+    environment:
+      FLARESOLVERR_URL: http://flaresolverr:8191
+  flaresolverr:
+    image: ghcr.io/flaresolverr/flaresolverr:latest
+    restart: unless-stopped
+```
 
 ## Endpoints
 

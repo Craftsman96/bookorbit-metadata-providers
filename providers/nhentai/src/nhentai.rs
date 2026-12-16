@@ -7,6 +7,8 @@ use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use tokio::sync::Semaphore;
 
+use crate::flaresolverr::FlareSolverr;
+
 /// A gallery answer lists every page; the longest run to a few hundred KB.
 const MAX_BODY_BYTES: usize = 4 << 20;
 /// Longer than this in the queue and the caller is told to come back later instead.
@@ -158,6 +160,8 @@ pub struct Client {
     base: String,
     api_key: Option<String>,
     http: reqwest::Client,
+    /// When set, a request Cloudflare challenges is sent once more through FlareSolverr.
+    flaresolverr: Option<FlareSolverr>,
     gate: Gate,
     tags: Mutex<TagCache>,
     cdn: Mutex<CdnCache>,
@@ -175,7 +179,13 @@ struct CdnCache {
 }
 
 impl Client {
-    pub fn new(base: &str, user_agent: &str, api_key: Option<String>, limits: Limits) -> Self {
+    pub fn new(
+        base: &str,
+        user_agent: &str,
+        api_key: Option<String>,
+        limits: Limits,
+        flaresolverr: Option<FlareSolverr>,
+    ) -> Self {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(12))
             .redirect(reqwest::redirect::Policy::limited(3))
@@ -186,6 +196,7 @@ impl Client {
             base: base.trim_end_matches('/').to_string(),
             api_key,
             http,
+            flaresolverr,
             gate: Gate::new(limits),
             tags: Mutex::new(TagCache {
                 filled: Instant::now(),
@@ -308,30 +319,34 @@ impl Client {
             req = req.header(AUTHORIZATION, format!("Key {key}"));
         }
         let failed = |error: reqwest::Error| UpstreamError::Failed(describe(&error));
-        let mut res = req.send().await.map_err(failed)?;
+        let request = req.build().map_err(failed)?;
+        let url = request.url().to_string();
+        let mut res = self.http.execute(request).await.map_err(failed)?;
 
         let status = res.status().as_u16();
         if is_challenge(status, res.headers()) {
-            // A bot check, not an answer. This provider does not try to get past it.
-            return Err(UpstreamError::Failed(format!(
-                "nhentai answered {status} with a Cloudflare challenge"
-            )));
-        }
-        match status {
-            404 => return Err(UpstreamError::NotFound),
-            429 => {
-                let retry_after_seconds = retry_after(res.headers());
-                if let Some(bucket) = bucket {
-                    self.gate
-                        .hold(bucket, Duration::from_secs(retry_after_seconds));
-                }
-                return Err(UpstreamError::RateLimited {
-                    retry_after_seconds,
-                });
+            let Some(solver) = &self.flaresolverr else {
+                // A bot check, not an answer.
+                return Err(UpstreamError::Failed(format!(
+                    "nhentai answered {status} with a Cloudflare challenge"
+                )));
+            };
+            // Once more through a real browser. FlareSolverr cannot send headers, so this
+            // request goes without the API key.
+            eprintln!(
+                "[upstream] [retry] status={status} - Cloudflare challenge, asking FlareSolverr"
+            );
+            let solved = solver.get(&url).await?;
+            if is_challenge(solved.status, &HeaderMap::new()) {
+                return Err(UpstreamError::Failed(format!(
+                    "FlareSolverr got {} from nhentai",
+                    solved.status
+                )));
             }
-            200..=299 => {}
-            status => return Err(UpstreamError::Failed(format!("nhentai answered {status}"))),
+            self.check_status(bucket, solved.status, solved.retry_after)?;
+            return parse(&solved.body);
         }
+        self.check_status(bucket, status, retry_after(res.headers()))?;
 
         let mut body = Vec::new();
         while let Some(chunk) = res.chunk().await.map_err(failed)? {
@@ -340,13 +355,39 @@ impl Client {
             }
             body.extend_from_slice(&chunk);
         }
-        serde_json::from_slice(&body)
-            .map_err(|error| UpstreamError::Failed(format!("nhentai answer unreadable: {error}")))
+        parse(&body)
+    }
+
+    fn check_status(
+        &self,
+        bucket: Option<Bucket>,
+        status: u16,
+        retry_after_seconds: u64,
+    ) -> Result<(), UpstreamError> {
+        match status {
+            404 => Err(UpstreamError::NotFound),
+            429 => {
+                if let Some(bucket) = bucket {
+                    self.gate
+                        .hold(bucket, Duration::from_secs(retry_after_seconds));
+                }
+                Err(UpstreamError::RateLimited {
+                    retry_after_seconds,
+                })
+            }
+            200..=299 => Ok(()),
+            status => Err(UpstreamError::Failed(format!("nhentai answered {status}"))),
+        }
     }
 }
 
+fn parse<T: DeserializeOwned>(body: &[u8]) -> Result<T, UpstreamError> {
+    serde_json::from_slice(body)
+        .map_err(|error| UpstreamError::Failed(format!("nhentai answer unreadable: {error}")))
+}
+
 /// An error with its causes, since reqwest's own message leaves out why a request failed.
-fn describe(error: &dyn std::error::Error) -> String {
+pub fn describe(error: &dyn std::error::Error) -> String {
     let mut message = error.to_string();
     let mut source = error.source();
     while let Some(cause) = source {
@@ -366,7 +407,7 @@ pub fn is_challenge(status: u16, headers: &HeaderMap) -> bool {
             .is_some_and(|value| value.eq_ignore_ascii_case("challenge"))
 }
 
-fn retry_after(headers: &HeaderMap) -> u64 {
+pub fn retry_after(headers: &HeaderMap) -> u64 {
     headers
         .get("retry-after")
         .and_then(|value| value.to_str().ok())

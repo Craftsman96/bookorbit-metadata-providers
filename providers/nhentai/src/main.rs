@@ -1,3 +1,4 @@
+mod flaresolverr;
 mod mapping;
 mod nhentai;
 mod server;
@@ -42,7 +43,12 @@ async fn main() {
         limits,
     };
     let keyed = if api_key.is_some() { "yes" } else { "no" };
-    let client = nhentai::Client::new(&api, &user_agent, api_key, limits);
+    // Optional: a FlareSolverr to retry a request Cloudflare challenges. Unset, a challenge is a 502.
+    let flaresolverr_url = env("FLARESOLVERR_URL", "");
+    let flaresolverr =
+        (!flaresolverr_url.is_empty()).then(|| flaresolverr::FlareSolverr::new(&flaresolverr_url));
+    let solver = if flaresolverr.is_some() { "yes" } else { "no" };
+    let client = nhentai::Client::new(&api, &user_agent, api_key, limits, flaresolverr);
     let app = server::routes(Arc::new(cfg), Arc::new(client));
 
     let port_number = port.parse::<u16>().expect("PORT must be a port number");
@@ -50,7 +56,7 @@ async fn main() {
         .await
         .expect("could not bind the port");
     eprintln!(
-        "[provider] [start] port={port} api={api} apiKey={keyed} version={VERSION} - listening"
+        "[provider] [start] port={port} api={api} apiKey={keyed} flaresolverr={solver} version={VERSION} - listening"
     );
     axum::serve(listener, app).await.expect("server stopped");
 }

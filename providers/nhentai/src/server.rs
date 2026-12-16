@@ -314,6 +314,7 @@ mod tests {
     use std::sync::Mutex;
 
     use super::*;
+    use crate::flaresolverr::FlareSolverr;
     use crate::nhentai::Limits;
 
     const NO_LIMITS: Limits = Limits {
@@ -362,7 +363,12 @@ mod tests {
                         .unwrap()
                         .push(auth.to_str().unwrap().to_string());
                 }
-                match fake.challenge.load(Ordering::SeqCst) {
+                // The fake FlareSolverr's own requests pass, as a real browser's would.
+                let challenge = match req.headers().get("x-test-browser") {
+                    Some(_) => 0,
+                    None => fake.challenge.load(Ordering::SeqCst),
+                };
+                match challenge {
                     0 => {}
                     403 => {
                         return (
@@ -439,8 +445,93 @@ mod tests {
             auth_token: token.map(str::to_string),
             limits,
         };
-        let client = Client::new(&upstream, "test", api_key.map(str::to_string), limits);
+        let client = Client::new(&upstream, "test", api_key.map(str::to_string), limits, None);
         serve(routes(Arc::new(cfg), Arc::new(client))).await
+    }
+
+    /// A provider whose nhentai challenges every request, with a FlareSolverr beside it.
+    async fn provider_behind_cloudflare(fake: Arc<Fake>, solver: Arc<FakeSolver>) -> String {
+        fake.challenge.store(403, Ordering::SeqCst);
+        let upstream = fake_nhentai(fake).await;
+        let solver_url = fake_flaresolverr(solver).await;
+        let cfg = Config {
+            auth_token: None,
+            limits: NO_LIMITS,
+        };
+        let client = Client::new(
+            &upstream,
+            "test",
+            None,
+            NO_LIMITS,
+            Some(FlareSolverr::new(&solver_url)),
+        );
+        serve(routes(Arc::new(cfg), Arc::new(client))).await
+    }
+
+    /// Answers like FlareSolverr's `/v1`: loads the URL "in a browser" (straight from the fake
+    /// nhentai, marked so it is not challenged) and returns the page the way Chrome shows JSON.
+    /// `fail` makes it answer like FlareSolverr when it gives up.
+    #[derive(Default)]
+    struct FakeSolver {
+        commands: Mutex<Vec<serde_json::Value>>,
+        fail: AtomicU16,
+    }
+
+    async fn fake_flaresolverr(solver: Arc<FakeSolver>) -> String {
+        let app = Router::new().route(
+            "/v1",
+            axum::routing::post(move |Json(command): Json<serde_json::Value>| {
+                let solver = solver.clone();
+                async move {
+                    solver.commands.lock().unwrap().push(command.clone());
+                    if solver.fail.load(Ordering::SeqCst) != 0 {
+                        return (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(json!({
+                                "status": "error",
+                                "message": "Error: Error solving the challenge. Timeout after 20.0 seconds.",
+                            })),
+                        );
+                    }
+                    let url = command["url"].as_str().unwrap();
+                    let res = reqwest::Client::new()
+                        .get(url)
+                        .header("x-test-browser", "1")
+                        .send()
+                        .await
+                        .unwrap();
+                    let status = res.status().as_u16();
+                    let mut headers = serde_json::Map::new();
+                    if let Some(value) = res.headers().get(header::RETRY_AFTER) {
+                        headers.insert("retry-after".into(), value.to_str().unwrap().into());
+                    }
+                    let text = res.text().await.unwrap();
+                    let escaped = text
+                        .replace('&', "&amp;")
+                        .replace('<', "&lt;")
+                        .replace('>', "&gt;");
+                    let page = format!(
+                        r#"<html><head><meta name="color-scheme" content="light dark"></head><body><pre style="word-wrap: break-word; white-space: pre-wrap;">{escaped}</pre></body></html>"#
+                    );
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "status": "ok",
+                            "message": "Challenge solved!",
+                            "solution": {
+                                "url": url,
+                                "status": status,
+                                "headers": headers,
+                                "response": page,
+                                "cookies": [],
+                                "userAgent": "Mozilla/5.0",
+                            },
+                        })),
+                    )
+                }
+            }),
+        );
+        serve(app).await
     }
 
     async fn provider(fake: Arc<Fake>) -> String {
@@ -708,5 +799,75 @@ mod tests {
             json!({ "maxConcurrency": 1, "minIntervalMs": 7500 })
         );
         assert_eq!(info["authenticationRequired"], false);
+    }
+
+    #[tokio::test]
+    async fn a_challenged_request_is_retried_once_through_flaresolverr() {
+        let (fake, solver) = (Arc::new(Fake::default()), Arc::new(FakeSolver::default()));
+        let base = provider_behind_cloudflare(fake.clone(), solver.clone()).await;
+
+        let (status, body, _) = get(&base, "/book/338240", None).await;
+        let book: BookMetadata = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            (status, book.title.as_str()),
+            (200, "Banquet of Swordswomen")
+        );
+        assert_eq!(book.cover, "https://i2.nhentai.net/galleries/1789889/1.jpg");
+
+        let body = search_body(&get(&base, "/search?query=witcher", None).await.1);
+        assert_eq!((body.matches.len(), body.partial), (4, false));
+        assert_eq!(body.matches[0].authors, ["Mifune Seijirou"]);
+
+        let commands = solver.commands.lock().unwrap().clone();
+        assert!(commands.iter().all(|c| c["cmd"] == "request.get"));
+        let urls: Vec<&str> = commands
+            .iter()
+            .map(|c| c["url"].as_str().unwrap())
+            .collect();
+        assert!(urls[0].ends_with("/api/v2/galleries/338240"), "{urls:?}");
+        assert!(
+            urls.iter()
+                .any(|u| u.contains("/api/v2/search?query=witcher&sort=popular")),
+            "{urls:?}"
+        );
+        // Each direct request was challenged once and retried once: gallery, CDN list, search,
+        // tags.
+        assert_eq!(commands.len(), 4, "{urls:?}");
+    }
+
+    #[tokio::test]
+    async fn flaresolverr_passes_on_not_found_and_rate_limits() {
+        let (fake, solver) = (Arc::new(Fake::default()), Arc::new(FakeSolver::default()));
+        let base = provider_behind_cloudflare(fake.clone(), solver).await;
+        assert_eq!(get(&base, "/book/999", None).await.0, 404);
+        fake.fail_status.store(429, Ordering::SeqCst);
+        let (status, _, headers) = get(&base, "/search?query=x", None).await;
+        assert_eq!(
+            (
+                status,
+                headers.get("retry-after").and_then(|v| v.to_str().ok())
+            ),
+            (429, Some("60"))
+        );
+    }
+
+    #[tokio::test]
+    async fn flaresolverr_failing_is_a_bad_gateway() {
+        let (fake, solver) = (Arc::new(Fake::default()), Arc::new(FakeSolver::default()));
+        solver.fail.store(1, Ordering::SeqCst);
+        let base = provider_behind_cloudflare(fake, solver.clone()).await;
+        assert_eq!(get(&base, "/search?query=x", None).await.0, 502);
+        assert_eq!(get(&base, "/book/338240", None).await.0, 502);
+        assert_eq!(solver.commands.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn flaresolverr_is_not_asked_without_a_challenge() {
+        let (fake, solver) = (Arc::new(Fake::default()), Arc::new(FakeSolver::default()));
+        let base = provider_behind_cloudflare(fake.clone(), solver.clone()).await;
+        fake.challenge.store(0, Ordering::SeqCst);
+        assert_eq!(get(&base, "/book/338240", None).await.0, 200);
+        assert_eq!(get(&base, "/search?query=witcher", None).await.0, 200);
+        assert!(solver.commands.lock().unwrap().is_empty());
     }
 }
